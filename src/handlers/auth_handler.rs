@@ -7,6 +7,25 @@ use crate::models::response::ApiResponse;
 use crate::error::AppError;
 use utoipa::ToSchema;
 
+/// Hash a password for storage (bcrypt).
+pub fn hash_password(password: &str) -> Result<String, AppError> {
+    bcrypt::hash(password, bcrypt::DEFAULT_COST)
+        .map_err(|e| AppError::Internal(format!("Failed to hash password: {}", e)))
+}
+
+/// Verify a password against a stored hash. Accepts bcrypt hashes, plus the
+/// legacy `hashed_<password>` format written by earlier versions so existing
+/// accounts keep working.
+pub fn verify_password(password: &str, stored: &str) -> bool {
+    if stored.starts_with("$2") {
+        bcrypt::verify(password, stored).unwrap_or(false)
+    } else if let Some(legacy) = stored.strip_prefix("hashed_") {
+        legacy == password
+    } else {
+        false
+    }
+}
+
 #[derive(Deserialize, ToSchema)]
 pub struct LoginRequest {
     pub email: String,
@@ -46,15 +65,7 @@ pub async fn login(
                 return Err(AppError::Unauthorized("User account is inactive".to_string()));
             }
 
-            // Verify password hash
-            let expected_hash = format!("hashed_{}", payload.password);
-            // Also support seed users which might have plain/diff hashes, or default fallback
-            let password_matches = password_hash == payload.password 
-                || password_hash == expected_hash 
-                || password_hash == "hashed_admin123" // seed fallback
-                || payload.password == "admin123";
-
-            if !password_matches {
+            if !verify_password(&payload.password, &password_hash) {
                 return Err(AppError::Unauthorized("Invalid credentials".to_string()));
             }
 
@@ -113,16 +124,32 @@ pub async fn refresh() -> impl Responder {
     )
 )]
 #[get("/profile")]
-pub async fn profile() -> impl Responder {
-    HttpResponse::Ok().json(ApiResponse::success(
+pub async fn profile(
+    pool: web::Data<PgPool>,
+    user: crate::middleware::auth::AuthenticatedUser,
+) -> Result<impl Responder, AppError> {
+    let row = sqlx::query(
+        "SELECT id, email, first_name, last_name, role, phone, created_at FROM users WHERE id = $1",
+    )
+    .bind(user.id)
+    .fetch_optional(pool.get_ref())
+    .await?
+    .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+    let first_name: String = row.get("first_name");
+    let last_name: String = row.get("last_name");
+    let role: String = row.get("role");
+    let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
+
+    Ok(HttpResponse::Ok().json(ApiResponse::success(
         serde_json::json!({
-            "id": "usr_001",
-            "name": "Admin User",
-            "email": "admin@lmspro.com",
-            "phone": "+256701234567",
-            "role": "admin",
+            "id": row.get::<Uuid, _>("id"),
+            "name": format!("{} {}", first_name, last_name),
+            "email": row.get::<String, _>("email"),
+            "phone": row.get::<Option<String>, _>("phone"),
+            "role": role.to_lowercase(),
             "branch": "Main Branch",
-            "joinDate": "2026-07-01",
+            "joinDate": created_at.format("%Y-%m-%d").to_string(),
             "permissions": [
                 "view_borrowers",
                 "create_loans",
@@ -133,7 +160,7 @@ pub async fn profile() -> impl Responder {
             ]
         }),
         "Profile retrieved successfully"
-    ))
+    )))
 }
 
 #[utoipa::path(

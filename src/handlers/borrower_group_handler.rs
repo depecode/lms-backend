@@ -1,7 +1,7 @@
 use actix_web::{get, post, put, delete, web, HttpResponse, Responder};
 use crate::models::response::ApiResponse;
 use crate::error::AppError;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 use serde::{Serialize, Deserialize};
 use chrono::{DateTime, Utc, NaiveDate};
@@ -122,6 +122,35 @@ pub async fn get_groups(
     .fetch_all(pool.get_ref())
     .await?;
 
+    // Load all memberships in one query and attach them to their groups
+    let rows = sqlx::query(
+        r#"
+        SELECT bgm.group_id, bgm.borrower_id,
+               (b.first_name || ' ' || b.last_name) AS member_name, bgm.role, bgm.join_date
+        FROM borrower_group_members bgm
+        JOIN borrowers b ON bgm.borrower_id = b.id
+        ORDER BY bgm.join_date
+        "#,
+    )
+    .fetch_all(pool.get_ref())
+    .await?;
+    let mut by_group: std::collections::HashMap<Uuid, Vec<BorrowerGroupMember>> = std::collections::HashMap::new();
+    for r in rows {
+        by_group.entry(r.get("group_id")).or_default().push(BorrowerGroupMember {
+            borrower_id: r.get("borrower_id"),
+            member_name: r.get("member_name"),
+            role: r.get("role"),
+            join_date: r.get("join_date"),
+        });
+    }
+    let groups: Vec<BorrowerGroupDetail> = groups
+        .into_iter()
+        .map(|g| {
+            let members = by_group.remove(&g.id).unwrap_or_default();
+            BorrowerGroupDetail { group: g, members }
+        })
+        .collect();
+
     Ok(HttpResponse::Ok().json(ApiResponse::success(groups, "Borrower groups list retrieved successfully")))
 }
 
@@ -141,39 +170,7 @@ pub async fn get_group(
     let id = Uuid::parse_str(&path.into_inner())
         .map_err(|_| AppError::BadRequest("Invalid group ID format".to_string()))?;
 
-    let group = sqlx::query_as::<_, BorrowerGroup>(
-        r#"
-        SELECT 
-            id, name, group_code, description, type, primary_borrower_id, 
-            primary_contact, contact_email, contact_phone, leader_name, 
-            leader_phone, location, country, formation_date, 
-            guarantee_percentage::float8 as guarantee_percentage, 
-            expected_member_count, status, created_at, updated_at
-        FROM borrower_groups
-        WHERE id = $1
-        "#,
-    )
-    .bind(id)
-    .fetch_optional(pool.get_ref())
-    .await?
-    .ok_or_else(|| AppError::NotFound("Borrower group not found".to_string()))?;
-
-    let members = sqlx::query_as::<_, BorrowerGroupMember>(
-        r#"
-        SELECT 
-            bgm.borrower_id, 
-            (b.first_name || ' ' || b.last_name) as member_name, 
-            bgm.role, bgm.join_date
-        FROM borrower_group_members bgm
-        JOIN borrowers b ON bgm.borrower_id = b.id
-        WHERE bgm.group_id = $1
-        "#,
-    )
-    .bind(id)
-    .fetch_all(pool.get_ref())
-    .await?;
-
-    let detail = BorrowerGroupDetail { group, members };
+    let detail = fetch_group_detail(pool.get_ref(), id).await?;
     Ok(HttpResponse::Ok().json(ApiResponse::success(detail, "Borrower group details retrieved successfully")))
 }
 
@@ -442,7 +439,8 @@ pub async fn add_member(
     .execute(pool.get_ref())
     .await?;
 
-    Ok(HttpResponse::Ok().json(ApiResponse::<()>::message("Member added to group successfully")))
+    let detail = fetch_group_detail(pool.get_ref(), group_id).await?;
+    Ok(HttpResponse::Ok().json(ApiResponse::success(detail, "Member added to group successfully")))
 }
 
 #[utoipa::path(
@@ -477,7 +475,8 @@ pub async fn remove_member(
         return Err(AppError::NotFound("Member not found in this group".to_string()));
     }
 
-    Ok(HttpResponse::Ok().json(ApiResponse::<()>::message("Member removed from group successfully")))
+    let detail = fetch_group_detail(pool.get_ref(), group_id).await?;
+    Ok(HttpResponse::Ok().json(ApiResponse::success(detail, "Member removed from group successfully")))
 }
 
 #[utoipa::path(
@@ -506,4 +505,42 @@ pub async fn delete_group(
     }
 
     Ok(HttpResponse::Ok().json(ApiResponse::<()>::message("Borrower group deleted successfully")))
+}
+
+/// Load a group with its members, or 404.
+async fn fetch_group_detail(pool: &PgPool, id: Uuid) -> Result<BorrowerGroupDetail, AppError> {
+    let group = sqlx::query_as::<_, BorrowerGroup>(
+        r#"
+        SELECT 
+            id, name, group_code, description, type, primary_borrower_id, 
+            primary_contact, contact_email, contact_phone, leader_name, 
+            leader_phone, location, country, formation_date, 
+            guarantee_percentage::float8 as guarantee_percentage, 
+            expected_member_count, status, created_at, updated_at
+        FROM borrower_groups
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Borrower group not found".to_string()))?;
+
+    let members = sqlx::query_as::<_, BorrowerGroupMember>(
+        r#"
+        SELECT 
+            bgm.borrower_id, 
+            (b.first_name || ' ' || b.last_name) as member_name, 
+            bgm.role, bgm.join_date
+        FROM borrower_group_members bgm
+        JOIN borrowers b ON bgm.borrower_id = b.id
+        WHERE bgm.group_id = $1
+        ORDER BY bgm.join_date
+        "#,
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(BorrowerGroupDetail { group, members })
 }

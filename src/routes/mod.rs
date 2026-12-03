@@ -1,4 +1,5 @@
-use actix_web::{web, HttpResponse};
+use actix_web::{middleware::from_fn, web, HttpResponse};
+use crate::middleware::auth::require_auth;
 mod health;
 use crate::handlers::{
     auth_handler, borrower_handler, loan_handler, loan_product_handler,
@@ -22,7 +23,9 @@ use crate::models::response::{ApiResponse, ResponseMeta, PaginatedResponse, Pagi
         borrower_handler::list_borrowers,
         borrower_handler::create_borrower,
         borrower_handler::get_borrower,
+        borrower_handler::get_borrower_accounts,
         borrower_handler::update_borrower,
+        borrower_handler::delete_borrower,
         borrower_handler::list_groups,
         borrower_handler::list_guarantors,
         borrower_group_handler::get_groups,
@@ -47,11 +50,20 @@ use crate::models::response::{ApiResponse, ResponseMeta, PaginatedResponse, Pagi
         loan_handler::approve_loan,
         loan_handler::disburse_loan,
         loan_handler::get_loan_scoring,
+        loan_handler::update_loan,
+        loan_handler::reject_loan,
+        loan_handler::get_loan_schedule,
+        loan_handler::export_loans,
         loan_product_handler::list_products,
         loan_product_handler::create_product,
         loan_product_handler::get_product,
+        loan_product_handler::get_product_stats,
+        loan_product_handler::update_product,
+        loan_product_handler::delete_product,
         repayment_handler::list_repayments,
         repayment_handler::record_payment,
+        repayment_handler::update_repayment,
+        repayment_handler::delete_repayment,
         repayment_handler::list_arrears,
         repayment_handler::get_arrears,
         repayment_handler::get_arrears_by_id,
@@ -68,6 +80,7 @@ use crate::models::response::{ApiResponse, ResponseMeta, PaginatedResponse, Pagi
         savings_handler::get_account,
         savings_handler::get_transactions,
         savings_handler::deposit,
+        savings_handler::get_savings_defaults,
         savings_handler::withdraw,
         savings_handler::create_account,
         savings_handler::get_savings_kpi,
@@ -83,6 +96,7 @@ use crate::models::response::{ApiResponse, ResponseMeta, PaginatedResponse, Pagi
         accounting_handler::record_transaction,
         accounting_handler::get_accounting_kpi,
         report_handler::get_portfolio_summary,
+        report_handler::get_savings_summary,
         report_handler::get_loan_stats,
         report_handler::export_report,
         report_handler::get_reports,
@@ -106,6 +120,7 @@ use crate::models::response::{ApiResponse, ResponseMeta, PaginatedResponse, Pagi
         document_handler::get_doc_versions,
         document_handler::delete_doc,
         workflow_handler::list_tasks,
+        workflow_handler::get_activity,
         workflow_handler::get_workflows,
         workflow_handler::get_workflow,
         workflow_handler::create_workflow,
@@ -161,6 +176,7 @@ use crate::models::response::{ApiResponse, ResponseMeta, PaginatedResponse, Pagi
         expense_handler::delete_expense,
         expense_handler::approve_expense,
         expense_handler::get_expense_kpi,
+        expense_handler::get_expense,
         collateral_handler::get_collaterals,
         collateral_handler::get_collateral,
         collateral_handler::create_collateral,
@@ -202,8 +218,10 @@ fn configure_common_routes(cfg: &mut web::ServiceConfig) {
                 .service(borrower_handler::create_borrower)
                 .service(borrower_handler::list_groups)
                 .service(borrower_handler::list_guarantors)
+                .service(borrower_handler::get_borrower_accounts)
                 .service(borrower_handler::get_borrower)
                 .service(borrower_handler::update_borrower)
+                .service(borrower_handler::delete_borrower)
         )
         .service(
             web::scope("/borrower-groups")
@@ -232,7 +250,12 @@ fn configure_common_routes(cfg: &mut web::ServiceConfig) {
             web::scope("/loans")
                 .service(loan_handler::list_loans)
                 .service(loan_handler::submit_loan)
+                // literal segments must be registered before /{id}
+                .service(loan_handler::export_loans)
                 .service(loan_handler::get_loan)
+                .service(loan_handler::update_loan)
+                .service(loan_handler::reject_loan)
+                .service(loan_handler::get_loan_schedule)
                 .service(loan_handler::approve_loan)
                 .service(loan_handler::disburse_loan)
                 .service(loan_handler::get_loan_scoring)
@@ -241,13 +264,18 @@ fn configure_common_routes(cfg: &mut web::ServiceConfig) {
             web::scope("/loan-products")
                 .service(loan_product_handler::list_products)
                 .service(loan_product_handler::create_product)
+                .service(loan_product_handler::get_product_stats)
                 .service(loan_product_handler::get_product)
+                .service(loan_product_handler::update_product)
+                .service(loan_product_handler::delete_product)
         )
         .service(
             web::scope("/repayments")
                 .service(repayment_handler::list_repayments)
                 .service(repayment_handler::record_payment)
                 .service(repayment_handler::list_arrears)
+                .service(repayment_handler::update_repayment)
+                .service(repayment_handler::delete_repayment)
         )
         .service(
             web::scope("/arrears")
@@ -264,6 +292,7 @@ fn configure_common_routes(cfg: &mut web::ServiceConfig) {
             web::scope("/savings")
                 .service(savings_handler::list_savings_accounts)
                 .service(savings_handler::bulk_upload_deposits)
+                .service(savings_handler::get_savings_defaults)
                 .service(savings_handler::get_account_history)
                 .route("/accounts", web::get().to(savings_handler::get_accounts))
                 .route("/accounts/", web::get().to(savings_handler::get_accounts))
@@ -315,27 +344,28 @@ fn configure_common_routes(cfg: &mut web::ServiceConfig) {
             web::scope("/documents")
                 .service(document_handler::upload_doc)
                 .service(document_handler::get_docs)
+                .service(document_handler::download_doc)
+                .service(document_handler::get_doc_versions)
                 .service(document_handler::get_entity_docs)
                 .service(document_handler::get_doc)
                 .service(document_handler::verify_doc)
-                .service(document_handler::download_doc)
-                .service(document_handler::get_doc_versions)
                 .service(document_handler::delete_doc)
         )
         .service(
             web::scope("/docs")
                 .service(document_handler::upload_doc)
                 .service(document_handler::get_docs)
+                .service(document_handler::download_doc)
+                .service(document_handler::get_doc_versions)
                 .service(document_handler::get_entity_docs)
                 .service(document_handler::get_doc)
                 .service(document_handler::verify_doc)
-                .service(document_handler::download_doc)
-                .service(document_handler::get_doc_versions)
                 .service(document_handler::delete_doc)
         )
         .service(
             web::scope("/workflows")
                 .service(workflow_handler::list_tasks)
+                .service(workflow_handler::get_activity)
                 .service(workflow_handler::get_workflows)
                 .service(workflow_handler::create_workflow)
                 .service(workflow_handler::get_instances)
@@ -369,6 +399,7 @@ fn configure_common_routes(cfg: &mut web::ServiceConfig) {
         .service(
             web::scope("/reports")
                 .service(report_handler::get_portfolio_summary)
+                .service(report_handler::get_savings_summary)
                 .service(report_handler::get_loan_stats)
                 .service(report_handler::export_report)
                 .service(report_handler::get_reports)
@@ -427,6 +458,8 @@ fn configure_common_routes(cfg: &mut web::ServiceConfig) {
                 .service(expense_handler::create_expense)
                 .service(expense_handler::get_categories)
                 .service(expense_handler::get_expense_kpi)
+                // after /categories and /kpi so those aren't captured by /{id}
+                .service(expense_handler::get_expense)
                 .service(expense_handler::update_expense)
                 .service(expense_handler::delete_expense)
                 .service(expense_handler::approve_expense)
@@ -441,19 +474,18 @@ fn configure_common_routes(cfg: &mut web::ServiceConfig) {
                 .service(collateral_handler::release)
                 .service(collateral_handler::delete_collateral)
         )
-        .service(
-            web::scope("/health")
-                .service(health::health_check)
-        );
+;
 }
 
 pub fn init(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/api/v1")
+            .wrap(from_fn(require_auth))
             .configure(configure_common_routes)
     )
     .service(
         web::scope("/api")
+            .wrap(from_fn(require_auth))
             .configure(configure_common_routes)
     )
     .service(

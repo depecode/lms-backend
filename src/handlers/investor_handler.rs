@@ -150,10 +150,7 @@ pub async fn create_investor(
     pool: web::Data<PgPool>,
     payload: web::Json<CreateInvestorRequest>,
 ) -> Result<impl Responder, AppError> {
-    let investor_type = match payload.r#type.as_str() {
-        "Individual" | "Institution" | "Bank" | "Government" | "NGO" => payload.r#type.clone(),
-        _ => "Individual".to_string(),
-    };
+    let investor_type = crate::error::require_one_of("investor type", payload.r#type.as_str(), &["Individual", "Institution", "Bank", "Government", "NGO"])?;
 
     let investor = sqlx::query_as::<_, Investor>(
         r#"
@@ -214,10 +211,7 @@ pub async fn update_investor(
 
     let name = payload.name.as_ref().unwrap_or(&existing.name);
     let r#type = payload.r#type.as_ref().unwrap_or(&existing.r#type);
-    let coerced_type = match r#type.as_str() {
-        "Individual" | "Institution" | "Bank" | "Government" | "NGO" => r#type.clone(),
-        _ => "Individual".to_string(),
-    };
+    let coerced_type = crate::error::require_one_of("type", r#type.as_str(), &["Individual", "Institution", "Bank", "Government", "NGO"])?;
     let contact_person = payload.contact_person.as_ref().or(existing.contact_person.as_ref());
     let email = payload.email.as_ref().unwrap_or(&existing.email);
     let phone = payload.phone.as_ref().unwrap_or(&existing.phone);
@@ -320,13 +314,16 @@ pub async fn record_investment(
         return Err(AppError::BadRequest("Amount must be positive".to_string()));
     }
 
-    let currency = payload.currency.clone().unwrap_or_else(|| "UGX".to_string());
+    let currency = match payload.currency.clone().filter(|c| !c.trim().is_empty()) {
+        Some(c) => c,
+        None => sqlx::query_scalar::<_, String>("SELECT value FROM system_settings WHERE key = 'currency'")
+            .fetch_optional(pool.get_ref())
+            .await?
+            .unwrap_or_else(|| "NGN".to_string()),
+    };
     let maturity_date = payload.start_date + Duration::days(30 * payload.term as i64);
 
-    let investment_type = match payload.r#type.as_str() {
-        "Equity" | "Debt" | "Grant" | "Guarantee" => payload.r#type.clone(),
-        _ => "Equity".to_string(),
-    };
+    let investment_type = crate::error::require_one_of("investment type", payload.r#type.as_str(), &["Equity", "Debt", "Grant", "Guarantee"])?;
 
     let investment = sqlx::query_as::<_, Investment>(
         r#"

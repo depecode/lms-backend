@@ -177,10 +177,7 @@ pub async fn create_collateral(
     let insured = payload.insured.unwrap_or(false);
     let lien = payload.lien.unwrap_or(false);
 
-    let collateral_type = match payload.r#type.as_str() {
-        "Land" | "Building" | "Vehicle" | "Equipment" | "Jewelry" | "Securities" | "Other" => payload.r#type.clone(),
-        _ => "Other".to_string(),
-    };
+    let collateral_type = crate::error::require_one_of("collateral type", payload.r#type.as_str(), &["Land", "Building", "Vehicle", "Equipment", "Jewelry", "Securities", "Other"])?;
 
     let id = sqlx::query_scalar::<_, Uuid>(
         r#"
@@ -263,10 +260,7 @@ pub async fn update_collateral(
     .ok_or_else(|| AppError::NotFound("Collateral not found".to_string()))?;
 
     let r#type = payload.r#type.as_ref().unwrap_or(&existing.r#type);
-    let coerced_type = match r#type.as_str() {
-        "Land" | "Building" | "Vehicle" | "Equipment" | "Jewelry" | "Securities" | "Other" => r#type.clone(),
-        _ => "Other".to_string(),
-    };
+    let coerced_type = crate::error::require_one_of("type", r#type.as_str(), &["Land", "Building", "Vehicle", "Equipment", "Jewelry", "Securities", "Other"])?;
     let description = payload.description.as_ref().unwrap_or(&existing.description);
     let location = payload.location.as_ref().or(existing.location.as_ref());
     let appraised_value = payload.appraised_value.unwrap_or(existing.appraised_value);

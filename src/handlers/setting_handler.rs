@@ -22,7 +22,32 @@ pub struct Branch {
     pub manager: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Customers registered at this branch
+    pub borrower_count: i64,
+    /// Disbursed, not yet closed loans of this branch's customers
+    pub active_loan_count: i64,
+    /// Still owed on those loans (scheduled total minus payments)
+    pub loans_portfolio: f64,
+    /// Balance of this branch's customers' savings accounts
+    pub savings_portfolio: f64,
 }
+
+/// Branch columns plus live portfolio figures for its customers.
+const BRANCH_SELECT: &str = r#"
+    SELECT br.id, br.name, br.code, br.address, br.city, br.phone, br.email, br.status, br.manager,
+           br.created_at, br.updated_at,
+           (SELECT COUNT(*) FROM borrowers b WHERE b.branch_id = br.id) AS borrower_count,
+           (SELECT COUNT(*) FROM loans l JOIN borrowers b ON b.id = l.borrower_id
+             WHERE b.branch_id = br.id AND l.status = 'Disbursed') AS active_loan_count,
+           COALESCE((SELECT SUM(GREATEST(
+                        COALESCE((SELECT SUM(total_payment) FROM repayment_schedules rs WHERE rs.loan_id = l.id), l.amount)
+                        - COALESCE((SELECT SUM(amount) FROM payments p WHERE p.loan_id = l.id), 0), 0))
+                     FROM loans l JOIN borrowers b ON b.id = l.borrower_id
+                     WHERE b.branch_id = br.id AND l.status = 'Disbursed'), 0)::float8 AS loans_portfolio,
+           COALESCE((SELECT SUM(sa.balance) FROM savings_accounts sa JOIN borrowers b ON b.id = sa.borrower_id
+                     WHERE b.branch_id = br.id), 0)::float8 AS savings_portfolio
+    FROM branches br
+"#;
 
 #[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -104,7 +129,7 @@ pub async fn list_branches(
     pool: web::Data<PgPool>,
 ) -> Result<impl Responder, AppError> {
     let branches = sqlx::query_as::<_, Branch>(
-        "SELECT id, name, code, address, city, phone, email, status, manager, created_at, updated_at FROM branches ORDER BY name ASC"
+        &format!("{} ORDER BY br.name ASC", BRANCH_SELECT)
     )
     .fetch_all(pool.get_ref())
     .await?;
@@ -156,7 +181,7 @@ pub async fn create_branch(
     .await?;
 
     let branch = sqlx::query_as::<_, Branch>(
-        "SELECT id, name, code, address, city, phone, email, status, manager, created_at, updated_at FROM branches WHERE id = $1"
+        &format!("{} WHERE br.id = $1", BRANCH_SELECT)
     )
     .bind(id)
     .fetch_one(pool.get_ref())
@@ -194,7 +219,7 @@ pub async fn get_branch(
     id: web::Path<Uuid>,
 ) -> Result<impl Responder, AppError> {
     let branch = sqlx::query_as::<_, Branch>(
-        "SELECT id, name, code, address, city, phone, email, status, manager, created_at, updated_at FROM branches WHERE id = $1"
+        &format!("{} WHERE br.id = $1", BRANCH_SELECT)
     )
     .bind(id.into_inner())
     .fetch_optional(pool.get_ref())
@@ -237,7 +262,7 @@ pub async fn update_branch(
     }
 
     let old_branch = sqlx::query_as::<_, Branch>(
-        "SELECT id, name, code, address, city, phone, email, status, manager, created_at, updated_at FROM branches WHERE id = $1"
+        &format!("{} WHERE br.id = $1", BRANCH_SELECT)
     )
     .bind(branch_id)
     .fetch_optional(pool.get_ref())
@@ -271,7 +296,7 @@ pub async fn update_branch(
     .await?;
 
     let branch = sqlx::query_as::<_, Branch>(
-        "SELECT id, name, code, address, city, phone, email, status, manager, created_at, updated_at FROM branches WHERE id = $1"
+        &format!("{} WHERE br.id = $1", BRANCH_SELECT)
     )
     .bind(branch_id)
     .fetch_one(pool.get_ref())
@@ -324,7 +349,7 @@ pub async fn delete_branch(
     }
 
     let branch = sqlx::query_as::<_, Branch>(
-        "SELECT id, name, code, address, city, phone, email, status, manager, created_at, updated_at FROM branches WHERE id = $1"
+        &format!("{} WHERE br.id = $1", BRANCH_SELECT)
     )
     .bind(branch_id)
     .fetch_optional(pool.get_ref())
@@ -403,15 +428,7 @@ pub async fn create_staff(
     .await?;
 
     if !branch_exists {
-        // Automatically insert a placeholder branch so dummy UI requests succeed!
-        sqlx::query(
-            "INSERT INTO branches (id, name, code, status) VALUES ($1, $2, $3, 'Active') ON CONFLICT DO NOTHING"
-        )
-        .bind(payload.branch_id)
-        .bind(format!("Branch {}", &payload.branch_id.to_string()[..8]))
-        .bind(format!("BR-{}", &payload.branch_id.to_string()[..8].to_uppercase()))
-        .execute(pool.get_ref())
-        .await?;
+        return Err(AppError::NotFound("Branch not found".to_string()));
     }
 
     // Check if email already exists
@@ -476,7 +493,7 @@ pub async fn get_audit_logs(
         FROM audit_logs a
         LEFT JOIN users u ON a.user_id = u.id
         ORDER BY a.created_at DESC 
-        LIMIT 100
+        LIMIT 1000
         "#
     )
     .fetch_all(pool.get_ref())

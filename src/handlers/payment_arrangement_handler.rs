@@ -56,65 +56,10 @@ pub async fn create_arrangement(
     .await?;
 
     if !loan_exists {
-        // Automatically register a placeholder borrower so dummy UI requests succeed!
-        let dummy_borrower_id = Uuid::new_v4();
-        sqlx::query(
-            r#"
-            INSERT INTO borrowers (id, first_name, last_name, email, phone, id_number, date_of_birth, address, city, country, kyc_status, status)
-            VALUES ($1, 'Dummy', 'Restructured Borrower', $2, $3, $4, '1990-01-01', '123 Restructure Blvd', 'Kampala', 'Uganda', 'approved', 'active')
-            ON CONFLICT DO NOTHING
-            "#
-        )
-        .bind(dummy_borrower_id)
-        .bind(format!("dummy.restructure.{}@lmspro.com", &dummy_borrower_id.to_string()[..8]))
-        .bind(format!("+25673{}", &dummy_borrower_id.to_string()[..6].replace("-", "")))
-        .bind(format!("ID-{}", &dummy_borrower_id.to_string()[..8].to_uppercase()))
-        .execute(pool.get_ref())
-        .await?;
-
-        // Automatically fetch first loan product, or create a placeholder one if empty
-        let mut product_id = sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM loan_products LIMIT 1"
-        )
-        .fetch_optional(pool.get_ref())
-        .await?;
-
-        if product_id.is_none() {
-            let p_id = Uuid::new_v4();
-            sqlx::query(
-                r#"
-                INSERT INTO loan_products (id, name, description, type, status, interest_rate_min, interest_rate_max, tenor_min_months, tenor_max_months, min_loan_amount, max_loan_amount)
-                VALUES ($1, 'Placeholder Product', 'Product created automatically for restructuring testing', 'Personal', 'Active', 10.0, 15.0, 1, 12, 1000.0, 100000.0)
-                ON CONFLICT DO NOTHING
-                "#
-            )
-            .bind(p_id)
-            .execute(pool.get_ref())
-            .await?;
-            product_id = Some(p_id);
-        }
-
-        // Create the requested loan
-        sqlx::query(
-            r#"
-            INSERT INTO loans (id, borrower_id, product_id, amount, tenor, interest_rate, status)
-            VALUES ($1, $2, $3, $4, 12, 12.0, 'Disbursed')
-            ON CONFLICT DO NOTHING
-            "#
-        )
-        .bind(payload.loan_id)
-        .bind(dummy_borrower_id)
-        .bind(product_id.unwrap())
-        .bind(payload.proposed_amount + 1000.0)
-        .execute(pool.get_ref())
-        .await?;
+        return Err(AppError::NotFound("Loan not found".to_string()));
     }
 
-    // Coerce unrecognized arrangement type values to 'Reschedule' to avoid check constraint violations
-    let arrangement_type = match payload.r#type.as_str() {
-        "Refinance" | "Reschedule" | "Write-off" | "Settlement" => payload.r#type.clone(),
-        _ => "Reschedule".to_string(),
-    };
+    let arrangement_type = crate::error::require_one_of("arrangement type", payload.r#type.as_str(), &["Refinance", "Reschedule", "Write-off", "Settlement"])?;
 
     let id = sqlx::query_scalar::<_, Uuid>(
         r#"

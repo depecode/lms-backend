@@ -474,3 +474,45 @@ pub async fn reject_task(
 
     Ok(HttpResponse::Ok().json(ApiResponse::<()>::message("Task rejected successfully")))
 }
+
+#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowActivity {
+    pub task_id: Uuid,
+    pub workflow_id: Uuid,
+    pub workflow_name: String,
+    pub instance_id: Uuid,
+    pub entity_type: String,
+    pub entity_id: Uuid,
+    pub step_number: i32,
+    pub step_name: String,
+    pub assigned_to: String,
+    pub status: String,
+    pub comments: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/workflows/activity",
+    responses((status = 200, description = "Recent workflow task activity (all statuses)", body = ApiResponse<Vec<WorkflowActivity>>)),
+    tag = "Workflows"
+)]
+#[get("/activity")]
+pub async fn get_activity(pool: web::Data<PgPool>) -> Result<impl Responder, AppError> {
+    let rows = sqlx::query_as::<_, WorkflowActivity>(
+        r#"
+        SELECT t.id AS task_id, d.id AS workflow_id, d.name AS workflow_name, i.id AS instance_id,
+               i.entity_type, i.entity_id, t.step_number, t.step_name, t.assigned_to, t.status,
+               t.comments, t.updated_at
+        FROM workflow_tasks t
+        JOIN workflow_instances i ON i.id = t.instance_id
+        JOIN workflow_definitions d ON d.id = i.workflow_id
+        ORDER BY t.updated_at DESC
+        LIMIT 200
+        "#,
+    )
+    .fetch_all(pool.get_ref())
+    .await?;
+    Ok(HttpResponse::Ok().json(ApiResponse::success(rows, "Workflow activity retrieved successfully")))
+}

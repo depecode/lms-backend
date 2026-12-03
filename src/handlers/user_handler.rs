@@ -65,8 +65,7 @@ pub async fn create_user(
     }
 
     let password = payload.password.clone().unwrap_or_else(|| "TempPass123!".to_string());
-    // Simple hash for seed/mock logic (in real apps we'd bcrypt or argon2)
-    let password_hash = format!("hashed_{}", password);
+    let password_hash = crate::handlers::auth_handler::hash_password(&password)?;
 
     let id = sqlx::query_scalar::<_, Uuid>(
         r#"

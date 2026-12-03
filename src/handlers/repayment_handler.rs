@@ -1,4 +1,4 @@
-use actix_web::{get, post, patch, web, HttpResponse, Responder};
+use actix_web::{get, post, put, patch, delete, web, HttpResponse, Responder};
 use crate::models::response::ApiResponse;
 use crate::error::AppError;
 use sqlx::{PgPool, Row};
@@ -16,6 +16,9 @@ pub struct Payment {
     pub payment_method: String,
     pub reference_no: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Borrower name; only populated by the list query.
+    #[sqlx(default)]
+    pub customer_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
@@ -75,10 +78,13 @@ pub async fn list_repayments(
     let payments = sqlx::query_as::<_, Payment>(
         r#"
         SELECT 
-            id, loan_id, payment_date, amount::float8 as amount, 
-            payment_method, reference_no, created_at
-        FROM payments
-        ORDER BY created_at DESC
+            p.id, p.loan_id, p.payment_date, p.amount::float8 as amount, 
+            p.payment_method, p.reference_no, p.created_at,
+            (b.first_name || ' ' || b.last_name) AS customer_name
+        FROM payments p
+        JOIN loans l ON l.id = p.loan_id
+        JOIN borrowers b ON b.id = l.borrower_id
+        ORDER BY p.created_at DESC
         "#,
     )
     .fetch_all(pool.get_ref())
@@ -115,71 +121,18 @@ pub async fn record_payment(
     .await?;
 
     if !loan_exists {
-        // Automatically register a placeholder borrower so dummy UI requests succeed!
-        let dummy_borrower_id = Uuid::new_v4();
-        sqlx::query(
-            r#"
-            INSERT INTO borrowers (id, first_name, last_name, email, phone, id_number, date_of_birth, address, city, country, kyc_status, status)
-            VALUES ($1, 'Dummy', 'Payment Borrower', $2, $3, $4, '1990-01-01', '123 Payment Blvd', 'Kampala', 'Uganda', 'approved', 'active')
-            ON CONFLICT DO NOTHING
-            "#
-        )
-        .bind(dummy_borrower_id)
-        .bind(format!("dummy.payment.{}@lmspro.com", &dummy_borrower_id.to_string()[..8]))
-        .bind(format!("+25679{}", &dummy_borrower_id.to_string()[..6].replace("-", "")))
-        .bind(format!("ID-{}", &dummy_borrower_id.to_string()[..8].to_uppercase()))
-        .execute(&mut *tx)
-        .await?;
+        return Err(AppError::NotFound("Loan not found".to_string()));
+    }
 
-        // Automatically fetch first loan product, or create a placeholder one if empty
-        let mut product_id = sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM loan_products LIMIT 1"
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        if product_id.is_none() {
-            let p_id = Uuid::new_v4();
-            sqlx::query(
-                r#"
-                INSERT INTO loan_products (id, name, description, type, status, interest_rate_min, interest_rate_max, tenor_min_months, tenor_max_months, min_loan_amount, max_loan_amount)
-                VALUES ($1, 'Placeholder Product', 'Product created automatically for payments testing', 'Personal', 'Active', 10.0, 15.0, 1, 12, 1000.0, 100000.0)
-                ON CONFLICT DO NOTHING
-                "#
-            )
-            .bind(p_id)
-            .execute(&mut *tx)
-            .await?;
-            product_id = Some(p_id);
-        }
-
-        // Create the requested loan
-        sqlx::query(
-            r#"
-            INSERT INTO loans (id, borrower_id, product_id, amount, tenor, interest_rate, status)
-            VALUES ($1, $2, $3, $4, 12, 12.0, 'Disbursed')
-            ON CONFLICT DO NOTHING
-            "#
-        )
+    let loan_status: String = sqlx::query_scalar("SELECT status FROM loans WHERE id = $1 FOR UPDATE")
         .bind(payload.loan_id)
-        .bind(dummy_borrower_id)
-        .bind(product_id.unwrap())
-        .bind(payload.amount + 1000.0)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-
-        // Create a default installment repayment schedule
-        sqlx::query(
-            r#"
-            INSERT INTO repayment_schedules (loan_id, installment_no, due_date, principal, interest, total_payment, balance, status)
-            VALUES ($1, 1, CURRENT_DATE + INTERVAL '1 month', $2, 0.0, $2, $2, 'Upcoming')
-            ON CONFLICT DO NOTHING
-            "#
-        )
-        .bind(payload.loan_id)
-        .bind(payload.amount + 1000.0)
-        .execute(&mut *tx)
-        .await?;
+    if loan_status != "Disbursed" {
+        return Err(AppError::BadRequest(format!(
+            "Payments can only be recorded against Disbursed loans (current status: {})",
+            loan_status
+        )));
     }
 
     // Ensure the reference number is unique, especially when using default mock values like "string"
@@ -201,10 +154,14 @@ pub async fn record_payment(
         _ => format!("PAY-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
     };
 
-    // Coerce unrecognized values to "Cash" to avoid check constraint violations
     let payment_method = match payload.payment_method.as_str() {
         "Cash" | "Bank Transfer" | "Mobile Money" | "Cheque" => payload.payment_method.clone(),
-        _ => "Cash".to_string(),
+        other => {
+            return Err(AppError::BadRequest(format!(
+                "Unsupported payment method '{}'. Use one of: Cash, Bank Transfer, Mobile Money, Cheque",
+                other
+            )))
+        }
     };
 
     let payment = sqlx::query_as::<_, Payment>(
@@ -221,73 +178,11 @@ pub async fn record_payment(
     .fetch_one(&mut *tx)
     .await?;
 
-    // Retrieve unpaid/upcoming installments for the loan
-    struct Installment {
-        pub id: Uuid,
-        pub total_payment: f64,
-    }
-
-    let installments = sqlx::query(
-        r#"
-        SELECT id, total_payment::float8 as total_payment
-        FROM repayment_schedules
-        WHERE loan_id = $1 AND status != 'Paid'
-        ORDER BY installment_no ASC
-        "#
-    )
-    .bind(payload.loan_id)
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .map(|row| Installment {
-        id: row.get("id"),
-        total_payment: row.get("total_payment")
-    })
-    .collect::<Vec<_>>();
-
-    let mut remaining_amount = payload.amount;
-
-    for inst in installments {
-        if remaining_amount <= 0.0 {
-            break;
-        }
-
-        if remaining_amount >= inst.total_payment {
-            // Mark installment as fully paid
-            sqlx::query(
-                "UPDATE repayment_schedules SET status = 'Paid', updated_at = NOW() WHERE id = $1"
-            )
-            .bind(inst.id)
-            .execute(&mut *tx)
-            .await?;
-            remaining_amount -= inst.total_payment;
-        } else {
-            // Partial payment - for simplicity, update balance but keep status as 'Due' (or Paid if close)
-            sqlx::query(
-                "UPDATE repayment_schedules SET balance = (balance - $1), updated_at = NOW() WHERE id = $2"
-            )
-            .bind(remaining_amount)
-            .bind(inst.id)
-            .execute(&mut *tx)
-            .await?;
-            break;
-        }
-    }
-
-    // Check if entire loan is fully paid
-    let outstanding_unpaid_exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM repayment_schedules WHERE loan_id = $1 AND status != 'Paid')"
-    )
-    .bind(payload.loan_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    if !outstanding_unpaid_exists {
-        sqlx::query("UPDATE loans SET status = 'Closed', updated_at = NOW() WHERE id = $1")
-            .bind(payload.loan_id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    recalculate_schedule(&mut tx, payload.loan_id).await?;
+    crate::db::ledger::sync_repayments(
+        &mut tx, payload.loan_id, None, payment.payment_date.date_naive(), &ref_no,
+        &format!("Repayment on {} ({})", crate::db::ledger::loan_ref(payload.loan_id), payment_method),
+    ).await?;
 
     tx.commit().await?;
 
@@ -642,4 +537,197 @@ pub async fn get_arrears_aging_summary(
         }),
         "Arrears aging summary retrieved successfully"
     )))
+}
+
+
+/// Rebuild a loan's installment statuses from the payments recorded against it.
+///
+/// Payments are applied to installments in order: an installment is `Paid` once the
+/// cumulative amount paid covers it; otherwise it is `Overdue` if past due, else
+/// `Upcoming`. `balance` is restored to the scheduled outstanding principal after
+/// each installment. A disbursed loan whose installments are all paid is `Closed`;
+/// a `Closed` loan that is no longer fully paid (e.g. a payment was deleted) goes
+/// back to `Disbursed`.
+pub async fn recalculate_schedule(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    loan_id: Uuid,
+) -> Result<(), AppError> {
+    let (loan_amount, loan_status): (f64, String) =
+        sqlx::query_as("SELECT amount::float8, status FROM loans WHERE id = $1")
+            .bind(loan_id)
+            .fetch_one(&mut **tx)
+            .await?;
+
+    let total_paid: f64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(amount), 0)::float8 FROM payments WHERE loan_id = $1",
+    )
+    .bind(loan_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let installments = sqlx::query(
+        r#"
+        SELECT id, principal::float8 AS principal, total_payment::float8 AS total_payment,
+               (due_date < CURRENT_DATE) AS past_due
+        FROM repayment_schedules
+        WHERE loan_id = $1
+        ORDER BY installment_no ASC
+        "#,
+    )
+    .bind(loan_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    if installments.is_empty() {
+        return Ok(());
+    }
+
+    let mut remaining = total_paid;
+    let mut principal_scheduled = 0.0;
+    let mut all_paid = true;
+    // Tolerance for rounding of the stored NUMERIC(15,2) amounts
+    const EPS: f64 = 0.005;
+
+    for row in &installments {
+        let id: Uuid = row.get("id");
+        let principal: f64 = row.get("principal");
+        let total: f64 = row.get("total_payment");
+        let past_due: bool = row.get("past_due");
+
+        principal_scheduled += principal;
+        let balance = (loan_amount - principal_scheduled).max(0.0);
+
+        let status = if remaining + EPS >= total {
+            remaining -= total;
+            "Paid"
+        } else {
+            all_paid = false;
+            remaining = 0.0;
+            if past_due { "Overdue" } else { "Upcoming" }
+        };
+
+        sqlx::query(
+            "UPDATE repayment_schedules SET status = $2, balance = $3, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(balance)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    let new_status = match (loan_status.as_str(), all_paid) {
+        ("Disbursed", true) => Some("Closed"),
+        ("Closed", false) => Some("Disbursed"),
+        _ => None,
+    };
+    if let Some(st) = new_status {
+        sqlx::query("UPDATE loans SET status = $2, updated_at = NOW() WHERE id = $1")
+            .bind(loan_id)
+            .bind(st)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateRepaymentRequest {
+    pub amount: Option<f64>,
+    pub payment_method: Option<String>,
+    pub reference_no: Option<String>,
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/repayments/{id}",
+    params(("id" = String, Path, description = "Payment ID")),
+    request_body = UpdateRepaymentRequest,
+    responses((status = 200, description = "Payment updated", body = ApiResponse<Payment>)),
+    tag = "Repayments"
+)]
+#[put("/{id}")]
+pub async fn update_repayment(
+    pool: web::Data<PgPool>,
+    path: web::Path<String>,
+    payload: web::Json<UpdateRepaymentRequest>,
+) -> Result<impl Responder, AppError> {
+    let id = Uuid::parse_str(&path.into_inner())
+        .map_err(|_| AppError::BadRequest("Invalid payment ID format".to_string()))?;
+    if matches!(payload.amount, Some(a) if a <= 0.0) {
+        return Err(AppError::BadRequest("Payment amount must be positive".to_string()));
+    }
+    if let Some(m) = &payload.payment_method {
+        if !matches!(m.as_str(), "Cash" | "Bank Transfer" | "Mobile Money" | "Cheque") {
+            return Err(AppError::BadRequest(
+                "Payment method must be one of: Cash, Bank Transfer, Mobile Money, Cheque".to_string(),
+            ));
+        }
+    }
+    let reference = payload.reference_no.clone().filter(|r| !r.trim().is_empty());
+
+    let mut tx = pool.begin().await?;
+    let payment = sqlx::query_as::<_, Payment>(
+        r#"
+        UPDATE payments SET
+            amount = COALESCE($2, amount),
+            payment_method = COALESCE($3, payment_method),
+            reference_no = COALESCE($4, reference_no)
+        WHERE id = $1
+        RETURNING id, loan_id, payment_date, amount::float8 as amount, payment_method, reference_no, created_at
+        "#,
+    )
+    .bind(id)
+    .bind(payload.amount)
+    .bind(&payload.payment_method)
+    .bind(reference)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Payment not found".to_string()))?;
+
+    recalculate_schedule(&mut tx, payment.loan_id).await?;
+    crate::db::ledger::sync_repayments(
+        &mut tx, payment.loan_id, None, chrono::Utc::now().date_naive(),
+        &format!("ADJ-{}", payment.reference_no.clone().unwrap_or_else(|| crate::db::ledger::loan_ref(payment.loan_id))),
+        &format!("Adjustment: payment on {} edited", crate::db::ledger::loan_ref(payment.loan_id)),
+    ).await?;
+    tx.commit().await?;
+
+    Ok(HttpResponse::Ok().json(ApiResponse::success(payment, "Payment updated and schedule recalculated")))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/repayments/{id}",
+    params(("id" = String, Path, description = "Payment ID")),
+    responses((status = 200, description = "Payment deleted")),
+    tag = "Repayments"
+)]
+#[delete("/{id}")]
+pub async fn delete_repayment(
+    pool: web::Data<PgPool>,
+    path: web::Path<String>,
+) -> Result<impl Responder, AppError> {
+    let id = Uuid::parse_str(&path.into_inner())
+        .map_err(|_| AppError::BadRequest("Invalid payment ID format".to_string()))?;
+
+    let mut tx = pool.begin().await?;
+    let (loan_id, reference): (Uuid, Option<String>) =
+        sqlx::query_as("DELETE FROM payments WHERE id = $1 RETURNING loan_id, reference_no")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Payment not found".to_string()))?;
+
+    recalculate_schedule(&mut tx, loan_id).await?;
+    crate::db::ledger::sync_repayments(
+        &mut tx, loan_id, None, chrono::Utc::now().date_naive(),
+        &format!("REV-{}", reference.unwrap_or_else(|| crate::db::ledger::loan_ref(loan_id))),
+        &format!("Reversal: payment on {} deleted", crate::db::ledger::loan_ref(loan_id)),
+    ).await?;
+    tx.commit().await?;
+
+    Ok(HttpResponse::Ok().json(ApiResponse::<()>::message("Payment deleted and schedule recalculated")))
 }

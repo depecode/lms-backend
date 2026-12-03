@@ -122,16 +122,7 @@ pub async fn get_notification(
     .await?;
 
     if !notification_exists {
-        sqlx::query(
-            r#"
-            INSERT INTO notifications (id, user_id, type, title, message, priority, channels, status, sent_date)
-            VALUES ($1, NULL, 'System', 'Placeholder Notification', 'Automatically created placeholder for detail testing', 'Low', ARRAY['InApp'], 'New', NOW())
-            ON CONFLICT DO NOTHING
-            "#
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+        return Err(AppError::NotFound("Notification not found".to_string()));
     }
 
     let notification = sqlx::query_as::<_, Notification>(
@@ -172,16 +163,7 @@ pub async fn mark_as_read(
     .await?;
 
     if !notification_exists {
-        sqlx::query(
-            r#"
-            INSERT INTO notifications (id, user_id, type, title, message, priority, channels, status, sent_date)
-            VALUES ($1, NULL, 'System', 'Placeholder Notification', 'Automatically created placeholder for detail testing', 'Low', ARRAY['InApp'], 'New', NOW())
-            ON CONFLICT DO NOTHING
-            "#
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+        return Err(AppError::NotFound("Notification not found".to_string()));
     }
 
     let notification = sqlx::query_as::<_, Notification>(
@@ -298,18 +280,7 @@ pub async fn send_notification(
         .await?;
         
         if !user_exists {
-            sqlx::query(
-                r#"
-                INSERT INTO users (id, first_name, last_name, email, password_hash, role, status, phone)
-                VALUES ($1, 'Dummy', 'User', $2, 'pbkdf2$placeholder', 'Admin', 'Active', $3)
-                ON CONFLICT DO NOTHING
-                "#
-            )
-            .bind(user_id)
-            .bind(format!("dummy.user.{}@lmspro.com", &user_id.to_string()[..8]))
-            .bind(format!("+25671{}", &user_id.to_string()[..6].replace("-", "")))
-            .execute(pool.get_ref())
-            .await?;
+            return Err(AppError::NotFound("Recipient user not found".to_string()));
         }
     }
 

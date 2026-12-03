@@ -40,6 +40,28 @@ async fn main() -> std::io::Result<()> {
         }
     }
 
+    // Post loans disbursed/repaid before ledger posting existed (idempotent)
+    match lms_api::db::ledger::backfill_loan_postings(&pool).await {
+        Ok(0) => {}
+        Ok(n) => println!("Posted {} existing loan(s) to the general ledger.", n),
+        Err(e) => eprintln!("WARNING: loan ledger backfill failed: {:?}", e),
+    }
+    match lms_api::db::ledger::backfill_savings_postings(&pool).await {
+        Ok(0) => {}
+        Ok(n) => println!("Posted {} existing savings item(s) to the general ledger.", n),
+        Err(e) => eprintln!("WARNING: savings ledger backfill failed: {:?}", e),
+    }
+    match lms_api::db::ledger::backfill_expense_postings(&pool).await {
+        Ok(0) => {}
+        Ok(n) => println!("Posted {} existing expense(s) to the general ledger.", n),
+        Err(e) => eprintln!("WARNING: expense ledger backfill failed: {:?}", e),
+    }
+    match lms_api::db::ledger::backfill_other_income_postings(&pool).await {
+        Ok(0) => {}
+        Ok(n) => println!("Posted {} existing other-income record(s) to the general ledger.", n),
+        Err(e) => eprintln!("WARNING: other-income ledger backfill failed: {:?}", e),
+    }
+
     // Dynamic Port Handling: Look for Render's PORT environment variable first
     let port: u16 = std::env::var("PORT")
         .unwrap_or_else(|_| config.app_port.to_string())

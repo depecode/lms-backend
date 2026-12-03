@@ -4,7 +4,7 @@ use crate::error::AppError;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 use serde::{Serialize, Deserialize};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 
 #[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -210,6 +210,32 @@ pub async fn update_expense(
     .await?
     .ok_or_else(|| AppError::NotFound("Expense not found".to_string()))?;
 
+    // Status workflow: Draft -> Submitted -> (Approved via /approve | Rejected) ; Approved -> Paid
+    if let Some(new_status) = payload.status.as_deref() {
+        crate::error::require_one_of("status", new_status, &["Draft", "Submitted", "Approved", "Rejected", "Paid"])?;
+        let allowed = match (existing.status.as_str(), new_status) {
+            (a, b) if a == b => true,
+            ("Draft", "Submitted") => true,
+            ("Submitted", "Rejected") | ("Submitted", "Draft") => true,
+            ("Rejected", "Draft") | ("Rejected", "Submitted") => true,
+            ("Approved", "Paid") => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(AppError::BadRequest(format!(
+                "Cannot change expense status from {} to {}{}",
+                existing.status,
+                new_status,
+                if new_status == "Approved" { " (use the approve action)" } else { "" }
+            )));
+        }
+    }
+    let edits_fields = payload.category_id.is_some() || payload.description.is_some() || payload.amount.is_some()
+        || payload.date.is_some() || payload.vendor.is_some() || payload.reference.is_some();
+    if edits_fields && matches!(existing.status.as_str(), "Approved" | "Paid") {
+        return Err(AppError::BadRequest(format!("{} expenses can no longer be edited", existing.status)));
+    }
+
     let category_id = payload.category_id.unwrap_or(existing.category_id);
     let description = payload.description.as_ref().unwrap_or(&existing.description);
     let amount = payload.amount.unwrap_or(existing.amount);
@@ -242,6 +268,9 @@ pub async fn update_expense(
     .fetch_one(&mut *tx)
     .await?;
 
+    // Posts the payment when the expense moves to Paid
+    crate::db::ledger::sync_expense(&mut tx, id, false, Utc::now().date_naive()).await?;
+
     tx.commit().await?;
 
     Ok(HttpResponse::Ok().json(ApiResponse::success(updated, "Expense updated successfully")))
@@ -263,14 +292,23 @@ pub async fn delete_expense(
     let id = Uuid::parse_str(&path.into_inner())
         .map_err(|_| AppError::BadRequest("Invalid expense ID format".to_string()))?;
 
-    let result = sqlx::query("DELETE FROM expenses WHERE id = $1")
+    let mut tx = pool.begin().await?;
+    let locked: Option<Uuid> = sqlx::query_scalar("SELECT id FROM expenses WHERE id = $1 FOR UPDATE")
         .bind(id)
-        .execute(pool.get_ref())
+        .fetch_optional(&mut *tx)
         .await?;
-
-    if result.rows_affected() == 0 {
+    if locked.is_none() {
         return Err(AppError::NotFound("Expense not found".to_string()));
     }
+
+    // Reverse whatever an approved/paid expense had posted before it goes
+    crate::db::ledger::sync_expense(&mut tx, id, true, Utc::now().date_naive()).await?;
+
+    sqlx::query("DELETE FROM expenses WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
 
     Ok(HttpResponse::Ok().json(ApiResponse::<()>::message("Expense deleted successfully")))
 }
@@ -291,20 +329,38 @@ pub async fn approve_expense(
     let id = Uuid::parse_str(&path.into_inner())
         .map_err(|_| AppError::BadRequest("Invalid expense ID format".to_string()))?;
 
+    let mut tx = pool.begin().await?;
     let updated = sqlx::query_as::<_, Expense>(
         r#"
         UPDATE expenses 
         SET status = 'Approved', updated_at = NOW() 
-        WHERE id = $1
+        WHERE id = $1 AND status = 'Submitted'
         RETURNING id, category_id, 
             (SELECT name FROM expense_categories WHERE id = category_id) as category_name, 
             description, amount::float8 as amount, date, vendor, reference, status, attachments
         "#,
     )
     .bind(id)
-    .fetch_optional(pool.get_ref())
-    .await?
-    .ok_or_else(|| AppError::NotFound("Expense not found".to_string()))?;
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let updated = match updated {
+        Some(e) => e,
+        None => {
+            let status: Option<String> = sqlx::query_scalar("SELECT status FROM expenses WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            return Err(match status {
+                None => AppError::NotFound("Expense not found".to_string()),
+                Some(st) => AppError::BadRequest(format!("Only Submitted expenses can be approved (current status: {})", st)),
+            });
+        }
+    };
+
+    // Accrue the expense: Dr expense account / Cr Accounts Payable
+    crate::db::ledger::sync_expense(&mut tx, id, false, Utc::now().date_naive()).await?;
+    tx.commit().await?;
 
     Ok(HttpResponse::Ok().json(ApiResponse::success(updated, "Expense approved successfully")))
 }
@@ -353,4 +409,39 @@ pub async fn get_expense_kpi(
         }),
         "Expense KPIs retrieved successfully"
     )))
+}
+
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/expenses/{id}",
+    params(("id" = String, Path, description = "Expense ID")),
+    responses((status = 200, description = "Expense details", body = ApiResponse<Expense>)),
+    tag = "Expenses"
+)]
+#[get("/{id}")]
+pub async fn get_expense(
+    pool: web::Data<PgPool>,
+    path: web::Path<String>,
+) -> Result<impl Responder, AppError> {
+    let id = Uuid::parse_str(&path.into_inner())
+        .map_err(|_| AppError::BadRequest("Invalid expense ID format".to_string()))?;
+
+    let expense = sqlx::query_as::<_, Expense>(
+        r#"
+        SELECT 
+            e.id, e.category_id, ec.name as category_name, e.description, 
+            e.amount::float8 as amount, e.date, e.vendor, e.reference, 
+            e.status, e.attachments
+        FROM expenses e
+        JOIN expense_categories ec ON e.category_id = ec.id
+        WHERE e.id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool.get_ref())
+    .await?
+    .ok_or_else(|| AppError::NotFound("Expense not found".to_string()))?;
+
+    Ok(HttpResponse::Ok().json(ApiResponse::success(expense, "Expense retrieved successfully")))
 }

@@ -57,6 +57,64 @@ pub struct FinancialStatement {
     pub total_income: f64,
     pub total_expenses: f64,
     pub net_profit: f64,
+    // Components, so the totals can be explained
+    pub ledger_assets: f64,
+    pub loans_receivable: f64,
+    pub ledger_liabilities: f64,
+    pub customer_deposits: f64,
+    pub interest_income: f64,
+    pub other_income: f64,
+}
+
+/// One place that computes the institution's figures, used by both the
+/// statements and the KPI endpoints so they always agree.
+///  - Assets: ledger accounts 1xxx (debit - credit); loans receivable (1201) is shown separately
+///  - Liabilities: ledger accounts 2xxx (credit - debit); customer deposits (2101) shown separately
+///  - Equity: assets - liabilities
+///  - Income: ledger accounts 4xxx; interest on loans (4001) shown separately from other income
+///  - Expenses: ledger accounts 5xxx (approved/paid expenses, interest on savings)
+async fn compute_financials(pool: &PgPool) -> Result<FinancialStatement, AppError> {
+    let r = sqlx::query(
+        r#"
+        SELECT
+          (SELECT COALESCE(SUM(debit) - SUM(credit), 0)::float8 FROM general_ledger_entries WHERE account_code LIKE '1%' AND account_code <> '1201') AS ledger_assets,
+          (SELECT COALESCE(SUM(credit) - SUM(debit), 0)::float8 FROM general_ledger_entries WHERE account_code LIKE '2%' AND account_code <> '2101') AS ledger_liabilities,
+          (SELECT COALESCE(SUM(debit) - SUM(credit), 0)::float8 FROM general_ledger_entries WHERE account_code = '1201') AS loans_receivable,
+          (SELECT COALESCE(SUM(credit) - SUM(debit), 0)::float8 FROM general_ledger_entries WHERE account_code = '2101') AS customer_deposits,
+          (SELECT COALESCE(SUM(credit) - SUM(debit), 0)::float8 FROM general_ledger_entries WHERE account_code = '4001') AS interest_income,
+          (SELECT COALESCE(SUM(credit) - SUM(debit), 0)::float8 FROM general_ledger_entries WHERE account_code LIKE '4%' AND account_code <> '4001') AS other_income,
+          (SELECT COALESCE(SUM(debit) - SUM(credit), 0)::float8 FROM general_ledger_entries WHERE account_code LIKE '5%') AS expenses
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+
+    let ledger_assets: f64 = r.get("ledger_assets");
+    let loans_receivable: f64 = r.get("loans_receivable");
+    let ledger_liabilities: f64 = r.get("ledger_liabilities");
+    let customer_deposits: f64 = r.get("customer_deposits");
+    let interest_income: f64 = r.get("interest_income");
+    let other_income: f64 = r.get("other_income");
+    let total_expenses: f64 = r.get("expenses");
+
+    let total_assets = ledger_assets + loans_receivable;
+    let total_liabilities = ledger_liabilities + customer_deposits;
+    let total_income = interest_income + other_income;
+    Ok(FinancialStatement {
+        period: format!("As of {}", Utc::now().format("%Y-%m-%d")),
+        total_assets,
+        total_liabilities,
+        total_equity: total_assets - total_liabilities,
+        total_income,
+        total_expenses,
+        net_profit: total_income - total_expenses,
+        ledger_assets,
+        loans_receivable,
+        ledger_liabilities,
+        customer_deposits,
+        interest_income,
+        other_income,
+    })
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -82,7 +140,9 @@ pub struct RecordIncomeRequest {
     pub gl_account: String,
     pub reference: Option<String>,
     pub status: Option<String>,
-    pub recorded_by: String,
+    /// Ignored if sent: the server records the signed-in user.
+    #[serde(default)]
+    pub recorded_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -130,52 +190,7 @@ pub async fn get_ledger(
 pub async fn get_statements(
     pool: web::Data<PgPool>,
 ) -> Result<impl Responder, AppError> {
-    // Return standard financial statements for current period
-    let period = "2026-07".to_string();
-
-    let total_other_income: f64 = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(SUM(amount)::float8, 0.0) FROM other_incomes WHERE status = 'Posted'"
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
-
-    let total_payment_interest: f64 = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(SUM(interest)::float8, 0.0) FROM repayment_schedules WHERE status = 'Paid'"
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
-
-    let total_income = total_other_income + total_payment_interest;
-
-    let total_expenses: f64 = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(SUM(amount)::float8, 0.0) FROM expenses WHERE status IN ('Approved', 'Paid')"
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
-
-    let net_profit = total_income - total_expenses;
-
-    let total_savings: f64 = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(SUM(balance)::float8, 0.0) FROM savings_accounts"
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
-
-    let total_loans_outstanding: f64 = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(SUM(balance)::float8, 0.0) FROM repayment_schedules WHERE status != 'Paid'"
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
-
-    let statement = FinancialStatement {
-        period,
-        total_assets: total_loans_outstanding + 15000000.0, // Outstanding loan assets + Cash reserves
-        total_liabilities: total_savings, // Savings accounts are liabilities to the institution
-        total_equity: 15000000.0 - total_savings,
-        total_income,
-        total_expenses,
-        net_profit,
-    };
+    let statement = compute_financials(pool.get_ref()).await?;
 
     Ok(HttpResponse::Ok().json(ApiResponse::success(statement, "Financial statements retrieved successfully")))
 }
@@ -191,9 +206,10 @@ pub async fn get_statements(
 #[post("/other-income")]
 pub async fn record_other_income(
     pool: web::Data<PgPool>,
+    user: crate::middleware::auth::AuthenticatedUser,
     payload: web::Json<RecordIncomeRequest>,
 ) -> Result<impl Responder, AppError> {
-    let income = record_income_inner(pool.get_ref(), &payload).await?;
+    let income = record_income_inner(pool.get_ref(), &payload, &user.email).await?;
     Ok(HttpResponse::Created().json(ApiResponse::success(income, "Other income recorded successfully")))
 }
 
@@ -263,15 +279,17 @@ pub async fn get_income_by_id(
 async fn record_income_inner(
     pool: &PgPool,
     payload: &RecordIncomeRequest,
+    recorded_by: &str,
 ) -> Result<OtherIncome, AppError> {
     if payload.amount <= 0.0 {
         return Err(AppError::BadRequest("Amount must be positive".to_string()));
     }
 
-    // Coerce unrecognized status values to "Recorded" to avoid check constraint violations
+    crate::db::ledger::other_income_account(payload.gl_account.trim())?;
+
     let status = match payload.status.as_deref() {
-        Some("Recorded") | Some("Verified") | Some("Posted") => payload.status.clone().unwrap(),
-        _ => "Recorded".to_string(),
+        None | Some("") => "Recorded".to_string(),
+        Some(v) => crate::error::require_one_of("status", v, &["Recorded", "Verified", "Posted"])?,
     };
 
     // Ensure the reference number is unique, especially when using default mock values like "string"
@@ -293,7 +311,7 @@ async fn record_income_inner(
         _ => format!("INC-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
     };
 
-    // Automatically register a placeholder borrower if needed
+    // Validate related borrower/loan references
     if let Some(borrower_id) = payload.related_borrower_id {
         let borrower_exists = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM borrowers WHERE id = $1)"
@@ -303,23 +321,10 @@ async fn record_income_inner(
         .await?;
         
         if !borrower_exists {
-            sqlx::query(
-                r#"
-                INSERT INTO borrowers (id, first_name, last_name, email, phone, id_number, date_of_birth, address, city, country, kyc_status, status)
-                VALUES ($1, 'Dummy', 'Income Borrower', $2, $3, $4, '1990-01-01', '123 Income St', 'Kampala', 'Uganda', 'approved', 'active')
-                ON CONFLICT DO NOTHING
-                "#
-            )
-            .bind(borrower_id)
-            .bind(format!("dummy.income.{}@lmspro.com", &borrower_id.to_string()[..8]))
-            .bind(format!("+25674{}", &borrower_id.to_string()[..6].replace("-", "")))
-            .bind(format!("ID-{}", &borrower_id.to_string()[..8].to_uppercase()))
-            .execute(pool)
-            .await?;
+            return Err(AppError::NotFound("Related borrower not found".to_string()));
         }
     }
 
-    // Automatically register a placeholder borrower, product, and loan if needed
     if let Some(loan_id) = payload.related_loan_id {
         let loan_exists = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM loans WHERE id = $1)"
@@ -329,61 +334,11 @@ async fn record_income_inner(
         .await?;
         
         if !loan_exists {
-            // Automatically register a placeholder borrower if needed
-            let dummy_borrower_id = Uuid::new_v4();
-            sqlx::query(
-                r#"
-                INSERT INTO borrowers (id, first_name, last_name, email, phone, id_number, date_of_birth, address, city, country, kyc_status, status)
-                VALUES ($1, 'Dummy', 'Income Loan Borrower', $2, $3, $4, '1990-01-01', '123 Income Loan Blvd', 'Kampala', 'Uganda', 'approved', 'active')
-                ON CONFLICT DO NOTHING
-                "#
-            )
-            .bind(dummy_borrower_id)
-            .bind(format!("dummy.income.loan.{}@lmspro.com", &dummy_borrower_id.to_string()[..8]))
-            .bind(format!("+25675{}", &dummy_borrower_id.to_string()[..6].replace("-", "")))
-            .bind(format!("ID-{}", &dummy_borrower_id.to_string()[..8].to_uppercase()))
-            .execute(pool)
-            .await?;
-
-            // Automatically fetch first loan product, or create a placeholder one if empty
-            let mut product_id = sqlx::query_scalar::<_, Uuid>(
-                "SELECT id FROM loan_products LIMIT 1"
-            )
-            .fetch_optional(pool)
-            .await?;
-
-            if product_id.is_none() {
-                let p_id = Uuid::new_v4();
-                sqlx::query(
-                    r#"
-                    INSERT INTO loan_products (id, name, description, type, status, interest_rate_min, interest_rate_max, tenor_min_months, tenor_max_months, min_loan_amount, max_loan_amount)
-                    VALUES ($1, 'Placeholder Product', 'Product created automatically for income testing', 'Personal', 'Active', 10.0, 15.0, 1, 12, 1000.0, 100000.0)
-                    ON CONFLICT DO NOTHING
-                    "#
-                )
-                .bind(p_id)
-                .execute(pool)
-                .await?;
-                product_id = Some(p_id);
-            }
-
-            // Create the requested loan
-            sqlx::query(
-                r#"
-                INSERT INTO loans (id, borrower_id, product_id, amount, tenor, interest_rate, status)
-                VALUES ($1, $2, $3, $4, 12, 12.0, 'Disbursed')
-                ON CONFLICT DO NOTHING
-                "#
-            )
-            .bind(loan_id)
-            .bind(dummy_borrower_id)
-            .bind(product_id.unwrap())
-            .bind(payload.amount + 1000.0)
-            .execute(pool)
-            .await?;
+            return Err(AppError::NotFound("Related loan not found".to_string()));
         }
     }
 
+    let mut tx = pool.begin().await?;
     let income = sqlx::query_as::<_, OtherIncome>(
         r#"
         INSERT INTO other_incomes (
@@ -402,12 +357,16 @@ async fn record_income_inner(
     .bind(payload.related_loan_id)
     .bind(payload.related_borrower_id)
     .bind(payload.amount)
-    .bind(&payload.gl_account)
+    .bind(payload.gl_account.trim())
     .bind(&reference)
     .bind(&status)
-    .bind(&payload.recorded_by)
-    .fetch_one(pool)
+    .bind(recorded_by)
+    .fetch_one(&mut *tx)
     .await?;
+
+    // A record created as Posted goes straight to the ledger
+    crate::db::ledger::sync_other_income(&mut tx, income.id, Utc::now().date_naive()).await?;
+    tx.commit().await?;
 
     Ok(income)
 }
@@ -423,9 +382,10 @@ async fn record_income_inner(
 #[post("")]
 pub async fn record_income(
     pool: web::Data<PgPool>,
+    user: crate::middleware::auth::AuthenticatedUser,
     payload: web::Json<RecordIncomeRequest>,
 ) -> Result<impl Responder, AppError> {
-    let income = record_income_inner(pool.get_ref(), &payload).await?;
+    let income = record_income_inner(pool.get_ref(), &payload, &user.email).await?;
     Ok(HttpResponse::Created().json(ApiResponse::success(income, "Other income recorded successfully")))
 }
 
@@ -449,33 +409,23 @@ pub async fn update_income_status(
 
     let mut tx = pool.begin().await?;
 
-    // Check if other income record exists, if not create a placeholder
-    let income_exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM other_incomes WHERE id = $1)"
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    if !income_exists {
-        sqlx::query(
-            r#"
-            INSERT INTO other_incomes (id, category, description, amount, gl_account, reference, status, recorded_by)
-            VALUES ($1, 'Placeholder Category', 'Automatically created placeholder for status testing', 100.00, '4001', $2, 'Recorded', 'System')
-            ON CONFLICT DO NOTHING
-            "#
-        )
+    // Lock the record so concurrent status changes are applied one at a time
+    let current_status: String = sqlx::query_scalar("SELECT status FROM other_incomes WHERE id = $1 FOR UPDATE")
         .bind(id)
-        .bind(format!("INC-{}", &id.to_string()[..8].to_uppercase()))
-        .execute(&mut *tx)
-        .await?;
-    }
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Income record not found".to_string()))?;
 
-    // Coerce unrecognized status values to "Recorded" to avoid check constraint violations
-    let target_status = match payload.status.as_str() {
-        "Recorded" | "Verified" | "Post" | "Posted" => payload.status.clone(),
-        _ => "Recorded".to_string(),
-    };
+    let target_status = crate::error::require_one_of("status", payload.status.as_str(), &["Recorded", "Verified", "Post", "Posted"])?;
+    let target_status = if target_status == "Post" { "Posted".to_string() } else { target_status };
+
+    // Posted is final: the income is in the ledger
+    if current_status == "Posted" && target_status != "Posted" {
+        return Err(AppError::BadRequest(format!(
+            "Posted income cannot be moved back to {}; record a correcting entry instead",
+            target_status
+        )));
+    }
 
     let updated = sqlx::query_as::<_, OtherIncome>(
         r#"
@@ -494,21 +444,8 @@ pub async fn update_income_status(
     .await?
     .ok_or_else(|| AppError::NotFound("Income record not found".to_string()))?;
 
-    // If status updated to 'Posted', automatically record a General Ledger Transaction entry!
-    if payload.status == "Posted" {
-        sqlx::query(
-            r#"
-            INSERT INTO general_ledger_entries (account_code, account_name, debit, credit, reference, description, module)
-            VALUES ($1, 'Other Income Receipts', $2, 0.00, $3, $4, 'Other Income')
-            "#
-        )
-        .bind(&updated.gl_account)
-        .bind(updated.amount)
-        .bind(&updated.reference)
-        .bind(&updated.description)
-        .execute(&mut *tx)
-        .await?;
-    }
+    // Posts Dr Cash / Cr income account once the record is Posted
+    crate::db::ledger::sync_other_income(&mut tx, id, Utc::now().date_naive()).await?;
 
     tx.commit().await?;
 
@@ -638,45 +575,17 @@ pub async fn record_transaction(
 pub async fn get_accounting_kpi(
     pool: web::Data<PgPool>,
 ) -> Result<impl Responder, AppError> {
-    let total_assets: f64 = sqlx::query_scalar::<_, f64>(
-        r#"
-        SELECT COALESCE(SUM(debit) - SUM(credit), 0.0)::float8 
-        FROM general_ledger_entries 
-        WHERE account_code LIKE '1%'
-        "#
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
-
-    let total_liabilities: f64 = sqlx::query_scalar::<_, f64>(
-        r#"
-        SELECT COALESCE(SUM(credit) - SUM(debit), 0.0)::float8 
-        FROM general_ledger_entries 
-        WHERE account_code LIKE '2%'
-        "#
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
-
-    let total_expenses: f64 = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(SUM(amount)::float8, 0.0) FROM expenses WHERE status IN ('Approved', 'Paid')"
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
-
-    let total_other_income: f64 = sqlx::query_scalar::<_, f64>(
-        "SELECT COALESCE(SUM(amount)::float8, 0.0) FROM other_incomes WHERE status = 'Posted'"
-    )
-    .fetch_one(pool.get_ref())
-    .await?;
-
+    let f = compute_financials(pool.get_ref()).await?;
     Ok(HttpResponse::Ok().json(ApiResponse::success(
         serde_json::json!({
-            "totalAssets": total_assets + 15000000.0,
-            "totalLiabilities": total_liabilities,
-            "equity": (total_assets + 15000000.0) - total_liabilities,
-            "netIncome": total_other_income - total_expenses,
-            "operatingExpenses": total_expenses
+            "totalAssets": f.total_assets,
+            "totalLiabilities": f.total_liabilities,
+            "equity": f.total_equity,
+            "totalIncome": f.total_income,
+            "netIncome": f.net_profit,
+            "operatingExpenses": f.total_expenses,
+            "loansReceivable": f.loans_receivable,
+            "customerDeposits": f.customer_deposits
         }),
         "Accounting KPIs retrieved successfully"
     )))
